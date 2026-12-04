@@ -182,8 +182,11 @@ fn convert(
 }
 
 fn node_to_cst(node: tree_sitter::Node<'_>, source: &[u8]) -> CstNode {
+    // A MISSING node is a token tree-sitter invented to finish the parse, never source
+    // content: it must not become a value (`[1, 2,]` would otherwise gain an empty number).
     let children: Vec<CstNode> = (0..node.named_child_count())
         .filter_map(|i| node.named_child(i))
+        .filter(|child| !child.is_missing())
         .map(|child| node_to_cst(child, source))
         .collect();
 
@@ -205,7 +208,66 @@ fn node_to_cst(node: tree_sitter::Node<'_>, source: &[u8]) -> CstNode {
     }
 }
 
-fn parse_source(source: &str) -> Result<CstNode, String> {
+/// Where tree-sitter's recovery lost part of the input, as (label, start_line, start_col,
+/// end_line, end_col): a token it had to insert (`{"a": 1` ends with a MISSING `}`), or an
+/// ERROR node holding anything but stray commas (`[1 true]` skips the `1`). A stray comma
+/// loses nothing, so JSONC trailing commas (`[1, 2,]`) keep their semantic tree.
+type SyntaxError = (String, u32, u32, u32, u32);
+
+fn first_content_loss(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<SyntaxError> {
+    let at = |label: String| {
+        let (start, end) = (node.start_position(), node.end_position());
+        Some((
+            label,
+            start.row as u32,
+            start.column as u32,
+            end.row as u32,
+            end.column as u32,
+        ))
+    };
+    if node.is_missing() && !is_trailing_comma_filler(node) {
+        return at(format!("missing {}", node.kind()));
+    }
+    if node.is_error() && !only_stray_commas(node, source) {
+        return at("unparsed JSON".to_string());
+    }
+    if !node.has_error() {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let children: Vec<_> = node.children(&mut cursor).collect();
+    children
+        .into_iter()
+        .find_map(|child| first_content_loss(child, source))
+}
+
+/// The value tree-sitter invents after a trailing comma in an array (`[1, 2,]` recovers as
+/// `[1, 2, MISSING number]`): a MISSING node between a `,` and the closing `]`. It stands
+/// for nothing in the source, so it is neither content nor a loss.
+fn is_trailing_comma_filler(node: tree_sitter::Node<'_>) -> bool {
+    let kind_of = |n: Option<tree_sitter::Node<'_>>| n.map(|n| n.kind());
+    node.is_missing()
+        && node.is_named()
+        && kind_of(node.prev_sibling()) == Some(",")
+        && kind_of(node.next_sibling()) == Some("]")
+}
+
+/// An ERROR node whose tokens are all `,` (comments aside).
+fn only_stray_commas(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    let mut cursor = node.walk();
+    let children: Vec<_> = node.children(&mut cursor).collect();
+    if children.is_empty() {
+        let text = node.utf8_text(source).unwrap_or("");
+        return text.trim().chars().all(|c| c == ',');
+    }
+    children.into_iter().all(|child| {
+        TRIVIA.contains(&child.kind())
+            || (!child.is_missing() && child.kind() == "," && child.child_count() == 0)
+            || (child.is_error() && only_stray_commas(child, source))
+    })
+}
+
+fn parse_source(source: &str) -> Result<(CstNode, Option<SyntaxError>), String> {
     let mut parser = tree_sitter::Parser::new();
     let lang = tree_sitter_json::LANGUAGE.into();
     parser
@@ -214,19 +276,35 @@ fn parse_source(source: &str) -> Result<CstNode, String> {
     let tree = parser
         .parse(source, None)
         .ok_or_else(|| "Parse failed".to_string())?;
-    Ok(node_to_cst(tree.root_node(), source.as_bytes()))
+    let root = tree.root_node();
+    Ok((
+        node_to_cst(root, source.as_bytes()),
+        first_content_loss(root, source.as_bytes()),
+    ))
 }
 
 fn process_impl(source: &str) -> String {
-    let root: CstNode = match parse_source(source) {
-        Ok(n) => n,
+    let (root, syntax_error) = match parse_source(source) {
+        Ok(parsed) => parsed,
         Err(e) => return format!(r#"{{"error":"{}"}}"#, e),
     };
     let mut memo: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
-    let sem = match convert(&root, "0", None, &mut memo) {
+    let mut sem = match convert(&root, "0", None, &mut memo) {
         Some(n) => n,
         None => return r#"{"error":"Empty semantic tree"}"#.to_string(),
     };
+    // Input whose recovery lost content must reach the host as a parse error (its explicit
+    // source fallback), never as a clean tree of a different value: report it as an ERROR
+    // node, the same convention as the other parser plugins (cmake-parser#6).
+    if let Some((label, start_line, start_col, end_line, end_col)) = syntax_error {
+        let id = format!("{}.{}", sem.id, sem.children.len());
+        sem.children.push(
+            SemanticNodeBuilder::new(
+                id, "ERROR", label, start_line, start_col, end_line, end_col, "",
+            )
+            .build(),
+        );
+    }
     match serde_json::to_string(&sem) {
         Ok(s) => s,
         Err(e) => format!(r#"{{"error":"Serialisation error: {}"}}"#, e),
@@ -369,15 +447,87 @@ mod tests {
     fn exponents_with_an_explicit_plus_sign_are_whole_numbers() {
         // json-parser#6: RFC 8259 exponents take an optional `+` or `-`. The grammar took only
         // `-`, so `1e+22` split into ERROR + `22` and `1e+22` -> `2e+22` read as unchanged.
-        for (source, label) in [("[1e+22]", "1e+22"), ("[2E+2]", "2E+2"), ("[-1.5e+3]", "-1.5e+3"),
-                                ("[1e22]", "1e22"), ("[1e-2]", "1e-2")] {
-            assert_eq!(number_labels(source), (vec![label.to_string()], false), "{source}");
+        for (source, label) in [
+            ("[1e+22]", "1e+22"),
+            ("[2E+2]", "2E+2"),
+            ("[-1.5e+3]", "-1.5e+3"),
+            ("[1e22]", "1e22"),
+            ("[1e-2]", "1e-2"),
+        ] {
+            assert_eq!(
+                number_labels(source),
+                (vec![label.to_string()], false),
+                "{source}"
+            );
         }
         let old: serde_json::Value = serde_json::from_str(&process_impl("[1e+22]")).unwrap();
         let new: serde_json::Value = serde_json::from_str(&process_impl("[2e+22]")).unwrap();
         assert_ne!(old["structural_hash"], new["structural_hash"]);
-        // Malformed numbers (`1e+`, `1e+-2`) are json-parser#7: this plugin does not yet
-        // surface ERROR nodes at all.
+        // Malformed numbers (`1e+`) are reported as parse errors (json-parser#7).
+    }
+
+    fn error_location(source: &str) -> Option<(u64, u64)> {
+        let tree: serde_json::Value = serde_json::from_str(&process_impl(source)).unwrap();
+        assert!(tree.get("error").is_none(), "{tree}");
+        tree["children"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|child| {
+                (child["node_type"] == "ERROR").then(|| {
+                    (
+                        child["position"]["start_line"].as_u64().unwrap(),
+                        child["position"]["start_col"].as_u64().unwrap(),
+                    )
+                })
+            })
+    }
+
+    #[test]
+    fn input_that_loses_content_reaches_the_host_as_a_parse_error() {
+        // json-parser#7: recovery dropped what it could not parse, so `[1 true]` became
+        // `[true]` and an unterminated object an empty document, both with no diagnostic.
+        for invalid in [
+            "[1 true]",
+            "{\"a\": 1,",
+            "{\"a\": 1",
+            "[1, 2",
+            "{\"a\" 1}",
+            "{a: 1}",
+            "[1e+]",
+            "[tru]",
+            "{\"a\": }",
+            "[\"abc",
+            "{\"a\": [1, {\"b\": 2}}",
+        ] {
+            assert!(
+                error_location(invalid).is_some(),
+                "{invalid:?} was accepted"
+            );
+            assert_eq!(process_impl(invalid), process_impl(invalid), "{invalid:?}");
+        }
+        // The lost `"b" 2` member is reported where recovery started skipping: its comma.
+        assert_eq!(error_location("{\"a\": 1,\n  \"b\" 2}"), Some((0, 7)));
+    }
+
+    #[test]
+    fn valid_json_and_stray_commas_stay_clean_trees() {
+        // A stray comma loses nothing, so JSONC trailing commas keep a semantic diff.
+        for clean in [
+            "{\"a\": [1, true, null, \"x\"], \"b\": {\"c\": -1.5e+3}}",
+            "[]",
+            "",
+            "// settings\n{\"a\": 1 /* inline */}\n",
+            "[1, 2,]",
+            "{\"a\": 1,}",
+        ] {
+            assert_eq!(error_location(clean), None, "{clean:?} was rejected");
+        }
+        // The value tree-sitter invents after `[1, 2,` is not a third element.
+        assert_eq!(
+            number_labels("[1, 2,]"),
+            (vec!["1".into(), "2".into()], false)
+        );
     }
 
     #[test]
@@ -416,7 +566,7 @@ mod tests {
     fn long_string_leaf_keeps_complete_utf8_source() {
         let payload = format!("{}suffix", "é🦀".repeat(4200));
         let source = format!(r#"{{"value":"{payload}"}}"#);
-        let root = parse_source(&source).unwrap();
+        let (root, _) = parse_source(&source).unwrap();
         fn find<'a>(node: &'a CstNode, payload: &str) -> Option<&'a CstNode> {
             if node.text.as_deref() == Some(payload) {
                 return Some(node);
@@ -425,7 +575,10 @@ mod tests {
         }
         let leaf = find(&root, &payload).expect("complete string_content leaf");
         assert_eq!(leaf.end_col - leaf.start_col, payload.len() as u32);
-        assert_eq!(&source[leaf.start_col as usize..leaf.end_col as usize], payload);
+        assert_eq!(
+            &source[leaf.start_col as usize..leaf.end_col as usize],
+            payload
+        );
     }
 
     #[test]
