@@ -267,6 +267,85 @@ fn only_stray_commas(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
     })
 }
 
+/// The first comma or `\\u` escape that no JSON dialect allows. The syntax tree has no trace of
+/// either, so without this `[1,,2]` -> `[1,2]` would read as formatting. One comma after the last
+/// item is fine: JSONC and JSON5 have it.
+fn first_invalid_token(source: &str) -> Option<SyntaxError> {
+    let bytes = source.as_bytes();
+    let (mut row, mut line_start) = (0u32, 0usize);
+    let mut depth = 0usize;
+    // Whether the last token ended a value, so that a comma can follow.
+    let mut after_value = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut end = i + 1;
+        match bytes[i] {
+            b'\n' => {
+                row += 1;
+                line_start = end;
+            }
+            b' ' | b'\t' | b'\r' => {}
+            b'"' => {
+                while end < bytes.len() && !matches!(bytes[end], b'"' | b'\n') {
+                    if bytes[end] != b'\\' {
+                        end += 1;
+                        continue;
+                    }
+                    if bytes.get(end + 1) == Some(&b'u') {
+                        let digits = bytes[end + 2..]
+                            .iter()
+                            .take(4)
+                            .take_while(|b| b.is_ascii_hexdigit())
+                            .count();
+                        if digits < 4 {
+                            let col = (end - line_start) as u32;
+                            let label = "invalid Unicode escape".to_string();
+                            return Some((label, row, col, row, col + 2 + digits as u32));
+                        }
+                    }
+                    end += if bytes.get(end + 1) == Some(&b'\n') { 1 } else { 2 };
+                }
+                end += usize::from(bytes.get(end) == Some(&b'"'));
+                after_value = true;
+            }
+            b'/' if bytes.get(end) == Some(&b'/') => {
+                while end < bytes.len() && bytes[end] != b'\n' {
+                    end += 1;
+                }
+            }
+            b'/' if bytes.get(end) == Some(&b'*') => {
+                end += 1;
+                while end < bytes.len() && !bytes[..end].ends_with(b"*/") || end < i + 4 {
+                    if bytes.get(end) == Some(&b'\n') {
+                        row += 1;
+                        line_start = end + 1;
+                    }
+                    end += 1;
+                }
+            }
+            b',' => {
+                if depth == 0 || !after_value {
+                    let col = (i - line_start) as u32;
+                    return Some(("unexpected comma".to_string(), row, col, row, col + 1));
+                }
+                after_value = false;
+            }
+            b'[' | b'{' => {
+                depth += 1;
+                after_value = false;
+            }
+            b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                after_value = true;
+            }
+            b':' => after_value = false,
+            _ => after_value = true,
+        }
+        i = end.min(bytes.len());
+    }
+    None
+}
+
 /// Deepest tree-sitter tree the recursive CST conversion will walk. Some inputs nest one
 /// level per character or line (`[[[[`, `((((`), and a few thousand levels overflow the
 /// stack, which in the Wasm sandbox is a trap rather than an error. Real files nest far less.
@@ -354,7 +433,7 @@ fn parse_source(source: &str) -> Result<(CstNode, Option<SyntaxError>), String> 
     let root = tree.root_node();
     Ok((
         node_to_cst(root, source.as_bytes()),
-        first_content_loss(root, source.as_bytes()),
+        first_content_loss(root, source.as_bytes()).or_else(|| first_invalid_token(source)),
     ))
 }
 
@@ -609,6 +688,33 @@ mod tests {
         }
         // The lost `"b" 2` member is reported where recovery started skipping: its comma.
         assert_eq!(error_location("{\"a\": 1,\n  \"b\" 2}"), Some((0, 7)));
+    }
+
+    #[test]
+    fn a_comma_or_escape_that_no_dialect_allows_is_a_parse_error() {
+        for (invalid, at) in [
+            ("[1,,2]", (0, 3)),
+            ("[1,,]", (0, 3)),
+            ("[,1]", (0, 1)),
+            ("[,]", (0, 1)),
+            ("[\"\"],", (0, 4)),
+            ("{\"a\": 1,\n /* é\n */ , \"b\": 2}", (2, 4)),
+            ("{\"a\": 1,,,}", (0, 8)),
+            ("[\"\\u00A\"]", (0, 2)),
+            ("[\"é\\uqqqq\"]", (0, 4)),
+        ] {
+            assert_eq!(error_location(invalid), Some(at), "{invalid:?}");
+        }
+        for clean in [
+            "[\"a,,b\", \"\\\\u\", \"\\u00e9\"]",
+            "[1 // a,,b\n, 2 /* ,, */ , 3 /**/]",
+            "[[], {}, \"\", ]",
+        ] {
+            assert_eq!(error_location(clean), None, "{clean:?} was rejected");
+        }
+        for partial in ["[\"a\\", "[\"\\u", "/*", "/* é", "/", "\"", "[\"a\n,"] {
+            process_impl(partial);
+        }
     }
 
     #[test]
